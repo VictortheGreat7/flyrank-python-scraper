@@ -1,19 +1,38 @@
+import json
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 HEADERS = {
     "User-Agent": "FlyRankInternshipA9/1.0 (+https://github.com/VictortheGreat7/flyrank-python-scraper)"
 }
 CACHE_DIR = Path(__file__).resolve().parent.parent / "cache"
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
+OUTPUT_DIR = Path(__file__).resolve().parent.parent / "output"
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 START_URL = "https://books.toscrape.com/catalogue/page-1.html"
 MAX_PAGES = 3
 DELAY_SECONDS = 0.6
+
+
+class BookRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(min_length=1)
+    product_url: str = Field(pattern=r"^https://")
+    price_text: str = Field(min_length=1)
+    price_gbp: float = Field(ge=0)
+    availability_text: str = Field(min_length=1)
+    rating_text: Literal["One", "Two", "Three", "Four", "Five"]
+    description: str | None = None
+    source_page: str = Field(pattern=r"^https://")
+    fetched_at: datetime
 
 
 def cache_path_for(url):
@@ -69,12 +88,12 @@ def discover_book_urls():
     for item in discovered:
         unique.setdefault(item["product_url"], item)
 
-    books = list(unique.values())
+    discovered_books = list(unique.values())
     print(
-        f"catalogue_pages={pages}, discovered={len(discovered)}, unique_urls={len(books)}"
+        f"catalogue_pages={pages}, discovered={len(discovered)}, unique_urls={len(discovered_books)}"
     )
 
-    return books
+    return discovered_books
 
 
 def extract_book(html, product_url, source_page):
@@ -103,17 +122,74 @@ def extract_book(html, product_url, source_page):
     }
 
 
-def main():
-    books = discover_book_urls()
+def parse_price(price_text):
+    return float(price_text.replace("£", "").replace(",", "").strip())
 
-    records = []
-    for book in books:
+
+def normalize(raw):
+    clean = dict(raw)
+    clean["price_gbp"] = parse_price(raw["price_text"])
+    return clean
+
+
+def store(records):
+    by_url = {r["product_url"]: r for r in records}
+    return list(by_url.values())
+
+
+def write_json(path, data):
+    path.write_text(
+        json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+
+def validate_records(raw_records):
+    valid, errors = [], []
+
+    for raw in raw_records:
+        try:
+            clean = normalize(raw)
+            book = BookRecord.model_validate(clean)
+            valid.append(book.model_dump(mode="json"))
+        except ValidationError as e:
+            errors.append(
+                {
+                    "product_url": raw.get("product_url"),
+                    "error": e.errors(
+                        include_url=False, include_context=False, include_input=False
+                    ),
+                }
+            )
+        except ValueError as e:
+            errors.append(
+                {
+                    "product_url": raw.get("product_url"),
+                    "error": str(e),
+                }
+            )
+
+    return valid, errors
+
+
+def main():
+    discovered_books = discover_book_urls()
+
+    raw_records = []
+    for book in discovered_books:
         html = fetch_page(book["product_url"])
         record = extract_book(html, book["product_url"], book["source_page"])
-        records.append(record)
+        raw_records.append(record)
 
-    print(f"detail_pages={len(records)}")
-    print(records[0])
+    print(f"detail_pages={len(raw_records)}")
+
+    valid, errors = validate_records(raw_records)
+    clean_records = store(valid)
+
+    write_json(OUTPUT_DIR / "books.json", clean_records)
+    write_json(OUTPUT_DIR / "errors.json", errors)
+
+    print(f"records={len(clean_records)}")
 
 
 if __name__ == "__main__":
