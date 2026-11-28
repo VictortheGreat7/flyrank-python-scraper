@@ -1,4 +1,5 @@
 import json
+import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,6 +20,9 @@ OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 START_URL = "https://books.toscrape.com/catalogue/page-1.html"
 MAX_PAGES = 3
 DELAY_SECONDS = 0.6
+STATS = {"pages_fetched": 0, "caches_hit": 0}
+RETRY_WAIT_SECONDS = 2
+INJECT_FAKE_URL = "--inject-fake-url" in sys.argv
 
 
 class BookRecord(BaseModel):
@@ -35,6 +39,10 @@ class BookRecord(BaseModel):
     fetched_at: datetime
 
 
+class FetchError(Exception):
+    pass
+
+
 def cache_path_for(url):
     path = urlparse(url).path.strip("/")
     return CACHE_DIR / (path.replace("/", "__") or "index")
@@ -43,13 +51,27 @@ def cache_path_for(url):
 def fetch_page(url):
     cache_path = cache_path_for(url)
     if cache_path.exists() and cache_path.stat().st_size > 0:
+        STATS["caches_hit"] += 1
         html = cache_path.read_text(encoding="utf-8")
         print(f"CACHE HIT {cache_path.name} ({len(html)} chars)")
         return html
 
-    response = requests.get(url, headers=HEADERS, timeout=10)
-    if response.status_code != 200:
-        raise RuntimeError(f"Fetch failed: {response.status_code} for {url}")
+    for attempt in (1, 2):
+        try:
+            response = requests.get(url, headers=HEADERS, timeout=10)
+        except (requests.Timeout, requests.ConnectionError) as e:
+            if attempt == 2:
+                raise FetchError(f"{type(e).__name__} for {url}") from e
+            time.sleep(RETRY_WAIT_SECONDS)
+            continue
+
+        if response.status_code == 200:
+            break
+        if response.status_code >= 500 and attempt == 1:
+            time.sleep(RETRY_WAIT_SECONDS)
+            continue
+
+        raise FetchError(f"status {response.status_code} for {url}")
 
     response.encoding = "utf-8"
     html = response.text
@@ -58,9 +80,18 @@ def fetch_page(url):
     tmp_path.write_text(html, encoding="utf-8")
     tmp_path.replace(cache_path)
 
+    STATS["pages_fetched"] += 1
     print(f"FETCH {cache_path.name} ({len(html)} chars)")
     time.sleep(DELAY_SECONDS)
     return html
+
+
+def dedupe(items):
+    unique = {}
+    for item in items:
+        unique.setdefault(item["product_url"], item)
+
+    return list(unique.values())
 
 
 def discover_book_urls():
@@ -79,16 +110,9 @@ def discover_book_urls():
             )
 
         next_a = soup.select_one("li.next a")
-        if next_a:
-            page_url = urljoin(page_url, next_a["href"])
-        else:
-            page_url = None
+        page_url = urljoin(page_url, next_a["href"]) if next_a else None
 
-    unique = {}
-    for item in discovered:
-        unique.setdefault(item["product_url"], item)
-
-    discovered_books = list(unique.values())
+    discovered_books = dedupe(discovered)
     print(
         f"catalogue_pages={pages}, discovered={len(discovered)}, unique_urls={len(discovered_books)}"
     )
@@ -132,11 +156,6 @@ def normalize(raw):
     return clean
 
 
-def store(records):
-    by_url = {r["product_url"]: r for r in records}
-    return list(by_url.values())
-
-
 def write_json(path, data):
     path.write_text(
         json.dumps(data, indent=2, ensure_ascii=False) + "\n",
@@ -173,23 +192,66 @@ def validate_records(raw_records):
 
 
 def main():
-    discovered_books = discover_book_urls()
+    started_at = datetime.now(UTC)
+    t0 = time.monotonic()
 
-    raw_records = []
-    for book in discovered_books:
-        html = fetch_page(book["product_url"])
-        record = extract_book(html, book["product_url"], book["source_page"])
-        raw_records.append(record)
+    raw_records, failed_urls, extract_errors, valid, errors, clean_records = (
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+    )
 
-    print(f"detail_pages={len(raw_records)}")
+    try:
+        discovered_books = discover_book_urls()
+        if INJECT_FAKE_URL:
+            discovered_books.append(
+                {
+                    "product_url": "https://books.toscrape.com/catalogue/this-book-does-not-exist_999/index.html",
+                    "source_page": START_URL,
+                }
+            )
 
-    valid, errors = validate_records(raw_records)
-    clean_records = store(valid)
+        for book in discovered_books:
+            try:
+                html = fetch_page(book["product_url"])
+                raw_records.append(
+                    extract_book(html, book["product_url"], book["source_page"])
+                )
+            except FetchError as e:
+                print(f"FAILED {e}")
+                failed_urls.append(book["product_url"])
+            except (AttributeError, StopIteration, TypeError) as e:
+                extract_errors.append(
+                    {
+                        "product_url": book["product_url"],
+                        "error": f"extract failed: {e}",
+                    }
+                )
 
-    write_json(OUTPUT_DIR / "books.json", clean_records)
-    write_json(OUTPUT_DIR / "errors.json", errors)
+        print(f"detail_pages={len(raw_records)}")
 
-    print(f"records={len(clean_records)}")
+        valid, errors = validate_records(raw_records)
+        errors = extract_errors + errors
+        clean_records = dedupe(valid)
+
+        write_json(OUTPUT_DIR / "books.json", clean_records)
+        write_json(OUTPUT_DIR / "errors.json", errors)
+
+        print(f"records={len(clean_records)}")
+    finally:
+        report = {
+            "started_at": started_at.isoformat(),
+            "duration_seconds": round(time.monotonic() - t0, 2),
+            "pages_fetched": STATS["pages_fetched"],
+            "caches_hit": STATS["caches_hit"],
+            "valid_records": len(clean_records),
+            "invalid_records": len(errors),
+            "failed_pages": len(failed_urls),
+        }
+        write_json(OUTPUT_DIR / "run-report.json", report)
 
 
 if __name__ == "__main__":
