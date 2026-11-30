@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import json
 import sys
 import time
@@ -24,6 +25,7 @@ DELAY_SECONDS = 0.6
 STATS = {"pages_fetched": 0, "cache_hits": 0}
 RETRY_WAIT_SECONDS = 2
 INJECT_FAKE_URL = "--inject-fake-url" in sys.argv
+HASH_EXCLUDE = {"fetched_at"}
 
 
 class BookRecord(BaseModel):
@@ -195,17 +197,49 @@ def validate_records(raw_records):
     return valid, errors
 
 
+def record_hash(record):
+    content = {k: v for k, v in record.items() if k not in HASH_EXCLUDE}
+    canonical = json.dumps(content, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+HASHES_PATH = OUTPUT_DIR / "hashes.json"
+
+
+def load_previous_hashes():
+    if HASHES_PATH.exists():
+        return json.loads(HASHES_PATH.read_text(encoding="utf-8"))
+    return {}
+
+
+def diff_runs(previous, records):
+    current = {r["product_url"]: record_hash(r) for r in records}
+
+    new = [u for u in current if u not in previous]
+    gone = [u for u in previous if u not in current]
+    changed = [u for u in current if u in previous and current[u] != previous[u]]
+    unchanged = [u for u in current if u in previous and current[u] == previous[u]]
+
+    return current, {
+        "new": len(new),
+        "changed": len(changed),
+        "unchanged": len(unchanged),
+        "gone": len(gone),
+    }
+
+
 def main():
     started_at = datetime.now(UTC)
     t0 = time.monotonic()
 
-    raw_records, failed_urls, extract_errors, valid, errors, clean_records = (
+    raw_records, failed_urls, extract_errors, valid, errors, clean_records, changes = (
         [],
         [],
         [],
         [],
         [],
         [],
+        {},
     )
 
     try:
@@ -245,6 +279,18 @@ def main():
         write_json(OUTPUT_DIR / "errors.json", errors)
 
         print(f"records={len(clean_records)}")
+
+        previous = load_previous_hashes()
+        current, changes = diff_runs(previous, clean_records)
+        write_json(HASHES_PATH, current)
+
+        with open(OUTPUT_DIR / "books.csv", "w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.DictWriter(f, fieldnames=FIELDS)
+            writer.writeheader()
+            for record in clean_records:
+                writer.writerow(
+                    {k: ("" if v is None else v) for k, v in record.items()}
+                )
     finally:
         report = {
             "started_at": started_at.isoformat(),
@@ -254,16 +300,10 @@ def main():
             "valid_records": len(clean_records),
             "invalid_records": len(errors),
             "failed_pages": len(failed_urls),
+            "changes": changes,
         }
-        write_json(OUTPUT_DIR / "run-report.json", report)
 
-        with open(OUTPUT_DIR / "books.csv", "w", newline="", encoding="utf-8-sig") as f:
-            writer = csv.DictWriter(f, fieldnames=FIELDS)
-            writer.writeheader()
-            for record in clean_records:
-                writer.writerow(
-                    {k: ("" if v is None else v) for k, v in record.items()}
-                )
+        write_json(OUTPUT_DIR / "run-report.json", report)
 
 
 if __name__ == "__main__":

@@ -94,6 +94,26 @@ From a clean first run:
 
 No browser is needed: the data is already in the HTML the server sends, so plain HTTP requests are enough and a browser would only add cost.
 
+Records are also hashed to detect changes. Hashes are stored in `output/hashes.json` and changes are reported:
+
+```json
+{
+  "started_at": "2026-11-30T14:48:25.672856+00:00",
+  "duration_seconds": 1.51,
+  "pages_fetched": 0,
+  "cache_hits": 63,
+  "valid_records": 60,
+  "invalid_records": 0,
+  "failed_pages": 0,
+  "changes": {
+    "new": 2,
+    "changed": 1,
+    "unchanged": 57,
+    "gone": 2
+  }
+}
+```
+
 ## Ethics Note
 
 Use official public APIs when they exist. Don't bypass logins, paywalls or denied access and collect only what you need.
