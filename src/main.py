@@ -4,6 +4,7 @@ import json
 import sys
 import time
 from datetime import UTC, datetime
+from html import escape
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urljoin, urlparse
@@ -11,6 +12,30 @@ from urllib.parse import urljoin, urlparse
 import requests
 from bs4 import BeautifulSoup
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+DASHBOARD_TEMPLATE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Scraper dashboard</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 2rem; background: #f6f7f9; color: #1c1e21; }
+  h1 { margin-bottom: 1.5rem; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 1rem; }
+  .card { background: #fff; border-radius: 8px; padding: 1rem 1.25rem; box-shadow: 0 1px 3px rgba(0,0,0,.1); }
+  .card h2 { font-size: .8rem; text-transform: uppercase; color: #65676b; margin: 0 0 .5rem; }
+  .card p { font-size: 1.4rem; margin: 0; }
+  .bad p { color: #c0392b; }
+</style>
+</head>
+<body>
+<h1>Books scraper: last run</h1>
+<div class="grid">
+__CARDS__
+</div>
+</body>
+</html>
+"""
 
 HEADERS = {
     "User-Agent": "FlyRankInternshipA9/1.0 (+https://github.com/VictortheGreat7/flyrank-python-scraper)"
@@ -25,6 +50,7 @@ DELAY_SECONDS = 0.6
 STATS = {"pages_fetched": 0, "cache_hits": 0}
 RETRY_WAIT_SECONDS = 2
 INJECT_FAKE_URL = "--inject-fake-url" in sys.argv
+RENDER_DASHBOARD = "--render-dashboard" in sys.argv
 HASH_EXCLUDE = {"fetched_at"}
 
 
@@ -228,6 +254,26 @@ def diff_runs(previous, records):
     }
 
 
+def render_dashboard(records, report):
+    prices = [r["price_gbp"] for r in records]
+    price_range = f"£{min(prices):.2f} to £{max(prices):.2f}" if prices else "n/a"
+
+    cards = [
+        ("Records", report["valid_records"], False),
+        ("Price range", price_range, False),
+        ("Invalid records", report["invalid_records"], report["invalid_records"] > 0),
+        ("Failed pages", report["failed_pages"], report["failed_pages"] > 0),
+        ("Last run (UTC)", report["started_at"][:19].replace("T", " "), False),
+        ("Duration", f"{report['duration_seconds']} s", False),
+    ]
+    html_cards = "\n".join(
+        f'<div class="card{" bad" if bad else ""}">'
+        f"<h2>{escape(label)}</h2><p>{escape(str(value))}</p></div>"
+        for label, value, bad in cards
+    )
+    return DASHBOARD_TEMPLATE.replace("__CARDS__", html_cards)
+
+
 def main():
     started_at = datetime.now(UTC)
     t0 = time.monotonic()
@@ -304,6 +350,10 @@ def main():
         }
 
         write_json(OUTPUT_DIR / "run-report.json", report)
+        if RENDER_DASHBOARD:
+            (OUTPUT_DIR / "dashboard.html").write_text(
+                render_dashboard(clean_records, report), encoding="utf-8"
+            )
 
 
 if __name__ == "__main__":

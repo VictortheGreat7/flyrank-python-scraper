@@ -32,6 +32,12 @@ uv run src/main.py
 uv run src/main.py --inject-fake-url
 ```
 
+- Run this if you want html for a tiny dashboard generated when run:
+
+```sh
+uv run src/main.py --render-dashboard
+```
+
 ## Book Record Schema
 
 ```python
