@@ -20,7 +20,7 @@ OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 START_URL = "https://books.toscrape.com/catalogue/page-1.html"
 MAX_PAGES = 3
 DELAY_SECONDS = 0.6
-STATS = {"pages_fetched": 0, "caches_hit": 0}
+STATS = {"pages_fetched": 0, "cache_hits": 0}
 RETRY_WAIT_SECONDS = 2
 INJECT_FAKE_URL = "--inject-fake-url" in sys.argv
 
@@ -51,7 +51,7 @@ def cache_path_for(url):
 def fetch_page(url):
     cache_path = cache_path_for(url)
     if cache_path.exists() and cache_path.stat().st_size > 0:
-        STATS["caches_hit"] += 1
+        STATS["cache_hits"] += 1
         html = cache_path.read_text(encoding="utf-8")
         print(f"CACHE HIT {cache_path.name} ({len(html)} chars)")
         return html
@@ -246,7 +246,7 @@ def main():
             "started_at": started_at.isoformat(),
             "duration_seconds": round(time.monotonic() - t0, 2),
             "pages_fetched": STATS["pages_fetched"],
-            "caches_hit": STATS["caches_hit"],
+            "cache_hits": STATS["cache_hits"],
             "valid_records": len(clean_records),
             "invalid_records": len(errors),
             "failed_pages": len(failed_urls),
