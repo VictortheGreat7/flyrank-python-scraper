@@ -1,3 +1,4 @@
+import csv
 import json
 import sys
 import time
@@ -37,6 +38,9 @@ class BookRecord(BaseModel):
     description: str | None = None
     source_page: str = Field(pattern=r"^https://")
     fetched_at: datetime
+
+
+FIELDS = list(BookRecord.model_fields)
 
 
 class FetchError(Exception):
@@ -252,6 +256,14 @@ def main():
             "failed_pages": len(failed_urls),
         }
         write_json(OUTPUT_DIR / "run-report.json", report)
+
+        with open(OUTPUT_DIR / "books.csv", "w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.DictWriter(f, fieldnames=FIELDS)
+            writer.writeheader()
+            for record in clean_records:
+                writer.writerow(
+                    {k: ("" if v is None else v) for k, v in record.items()}
+                )
 
 
 if __name__ == "__main__":

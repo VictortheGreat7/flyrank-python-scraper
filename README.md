@@ -97,3 +97,7 @@ No browser is needed: the data is already in the HTML the server sends, so plain
 ## Ethics Note
 
 Use official public APIs when they exist. Don't bypass logins, paywalls or denied access and collect only what you need.
+
+## Format Conversion
+
+The program now also outputs a `books.csv`. A missing description is written as an empty cell. Since all values are text, `price_gbp` and `fetched_at` have to be parsed again if it's to be used in something like Excel.
