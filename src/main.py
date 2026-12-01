@@ -152,6 +152,10 @@ def discover_book_urls():
     return discovered_books
 
 
+def clean_text(tag):
+    return " ".join(tag.split())
+
+
 def extract_book(html, product_url, source_page):
     soup = BeautifulSoup(html, "html.parser")
     main = soup.select_one("div.product_main")
@@ -159,11 +163,11 @@ def extract_book(html, product_url, source_page):
     rating_tag = main.select_one("p.star-rating")
     desc_tag = soup.select_one("#product_description + p")
 
-    title = main.select_one("h1").get_text(strip=True)
-    price_text = main.select_one("p.price_color").get_text(strip=True)
-    availability_text = " ".join(main.select_one("p.availability").get_text().split())
+    title = clean_text(main.select_one("h1").get_text())
+    price_text = clean_text(main.select_one("p.price_color").get_text())
+    availability_text = clean_text(main.select_one("p.availability").get_text())
     rating_text = next(c for c in rating_tag["class"] if c != "star-rating")
-    description = desc_tag.get_text(strip=True) if desc_tag else None
+    description = clean_text(desc_tag.get_text()) if desc_tag else None
     fetched_at = datetime.now(UTC).isoformat()
 
     return {

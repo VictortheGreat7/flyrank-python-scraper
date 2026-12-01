@@ -127,3 +127,16 @@ Use official public APIs when they exist. Don't bypass logins, paywalls or denie
 ## Format Conversion
 
 The program now also outputs a `books.csv`. A missing description is written as an empty cell. Since all values are text, `price_gbp` and `fetched_at` have to be parsed again if it's to be used in something like Excel.
+
+## Tests
+
+Run the parser tests (no network needed):
+
+```sh
+uv run pytest
+```
+
+The tests run `extract_book()` against small HTML files saved in `tests/fixtures/` and check:
+
+- if a book page with no description gives `description: null` while still being able to extract the other fields and,
+- if extracted text with extra whitespace is cleaned up.
