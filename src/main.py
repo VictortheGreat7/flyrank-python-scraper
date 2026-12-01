@@ -1,13 +1,17 @@
-import csv
-import hashlib
-import json
-import sys
-import time
+from csv import DictWriter
 from datetime import UTC, datetime
+from email import utils
+from hashlib import sha256 as hash256
 from html import escape
+from json import dumps as jsondump
+from json import loads as jsonload
 from pathlib import Path
+from random import uniform
+from sys import argv
+from time import monotonic, sleep
 from typing import Literal
 from urllib.parse import urljoin, urlparse
+from uuid import uuid4
 
 import requests
 from bs4 import BeautifulSoup
@@ -48,10 +52,16 @@ START_URL = "https://books.toscrape.com/catalogue/page-1.html"
 MAX_PAGES = 3
 DELAY_SECONDS = 0.6
 STATS = {"pages_fetched": 0, "cache_hits": 0}
-RETRY_WAIT_SECONDS = 2
-INJECT_FAKE_URL = "--inject-fake-url" in sys.argv
-RENDER_DASHBOARD = "--render-dashboard" in sys.argv
+INJECT_FAKE_URL = "--inject-fake-url" in argv
+RENDER_DASHBOARD = "--render-dashboard" in argv
+HASHES_PATH = OUTPUT_DIR / "hashes.json"
 HASH_EXCLUDE = {"fetched_at"}
+MAX_ATTEMPTS = 4
+BACKOFF_BASE = 1.0
+RETRY_AFTER_CAP = 60.0
+RETRYABLE_STATUS = {429} | set(range(500, 600))
+LOG_PATH = OUTPUT_DIR / "fetch-log.jsonl"
+RUN_ID = uuid4().hex[:8]
 
 
 class BookRecord(BaseModel):
@@ -80,6 +90,38 @@ def cache_path_for(url):
     return CACHE_DIR / (path.replace("/", "__") or "index")
 
 
+def backoff_seconds(attempt):
+    delay = BACKOFF_BASE * 2 ** (attempt - 1)
+    return delay + uniform(0, delay * 0.25)
+
+
+def parse_retry_after(value):
+    if not value:
+        return None
+
+    value = value.strip()
+
+    if value.isdigit():
+        return float(value)
+
+    try:
+        when = utils.parsedate_to_datetime(value)
+    except TypeError, ValueError:
+        return None
+
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+
+    return max(0.0, (when - datetime.now(UTC)).total_seconds())
+
+
+def log_event(**fields):
+    fields["ts"] = datetime.now(UTC).isoformat()
+    fields["run_id"] = RUN_ID
+    with open(LOG_PATH, "a", encoding="utf-8") as f:
+        f.write(jsondump(fields, ensure_ascii=False) + "\n")
+
+
 def fetch_page(url):
     cache_path = cache_path_for(url)
     if cache_path.exists() and cache_path.stat().st_size > 0:
@@ -88,22 +130,47 @@ def fetch_page(url):
         print(f"CACHE HIT {cache_path.name} ({len(html)} chars)")
         return html
 
-    for attempt in (1, 2):
+    for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
             response = requests.get(url, headers=HEADERS, timeout=10)
         except (requests.Timeout, requests.ConnectionError) as e:
-            if attempt == 2:
-                raise FetchError(f"{type(e).__name__} for {url}") from e
-            time.sleep(RETRY_WAIT_SECONDS)
-            continue
+            status, retry_after = None, None
+            reason = type(e).__name__
+        else:
+            status = response.status_code
+            if status == 200:
+                log_event(
+                    event="fetch", url=url, attempt=attempt, status=200, outcome="ok"
+                )
+                break
+            retry_after = parse_retry_after(response.headers.get("Retry-After"))
+            reason = f"status {status}"
 
-        if response.status_code == 200:
-            break
-        if response.status_code >= 500 and attempt == 1:
-            time.sleep(RETRY_WAIT_SECONDS)
-            continue
+        retryable = status is None or status in RETRYABLE_STATUS
+        too_long = retry_after is not None and retry_after > RETRY_AFTER_CAP
 
-        raise FetchError(f"status {response.status_code} for {url}")
+        if not retryable or too_long or attempt == MAX_ATTEMPTS:
+            log_event(
+                event="fetch",
+                url=url,
+                attempt=attempt,
+                status=status,
+                outcome="failed",
+                reason=reason,
+            )
+            raise FetchError(f"{reason} for {url} after {attempt} attempts(s)")
+
+        wait = retry_after if retry_after is not None else backoff_seconds(attempt)
+        log_event(
+            event="fetch",
+            url=url,
+            attempt=attempt,
+            status=status,
+            outcome="retry",
+            reason=reason,
+            wait_seconds=round(wait, 2),
+        )
+        sleep(wait)
 
     response.encoding = "utf-8"
     html = response.text
@@ -114,7 +181,7 @@ def fetch_page(url):
 
     STATS["pages_fetched"] += 1
     print(f"FETCH {cache_path.name} ({len(html)} chars)")
-    time.sleep(DELAY_SECONDS)
+    sleep(DELAY_SECONDS)
     return html
 
 
@@ -194,7 +261,7 @@ def normalize(raw):
 
 def write_json(path, data):
     path.write_text(
-        json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+        jsondump(data, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
 
@@ -229,16 +296,13 @@ def validate_records(raw_records):
 
 def record_hash(record):
     content = {k: v for k, v in record.items() if k not in HASH_EXCLUDE}
-    canonical = json.dumps(content, sort_keys=True, ensure_ascii=False)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-
-HASHES_PATH = OUTPUT_DIR / "hashes.json"
+    canonical = jsondump(content, sort_keys=True, ensure_ascii=False)
+    return hash256(canonical.encode("utf-8")).hexdigest()
 
 
 def load_previous_hashes():
     if HASHES_PATH.exists():
-        return json.loads(HASHES_PATH.read_text(encoding="utf-8"))
+        return jsonload(HASHES_PATH.read_text(encoding="utf-8"))
     return {}
 
 
@@ -279,8 +343,14 @@ def render_dashboard(records, report):
 
 
 def main():
+    log_event(
+        event="run_start",
+        flags=[a for a in argv[1:] if a.startswith("--")],
+        max_attempts=MAX_ATTEMPTS,
+        delay_seconds=DELAY_SECONDS,
+    )
     started_at = datetime.now(UTC)
-    t0 = time.monotonic()
+    t0 = monotonic()
 
     raw_records, failed_urls, extract_errors, valid, errors, clean_records, changes = (
         [],
@@ -335,7 +405,7 @@ def main():
         write_json(HASHES_PATH, current)
 
         with open(OUTPUT_DIR / "books.csv", "w", newline="", encoding="utf-8-sig") as f:
-            writer = csv.DictWriter(f, fieldnames=FIELDS)
+            writer = DictWriter(f, fieldnames=FIELDS)
             writer.writeheader()
             for record in clean_records:
                 writer.writerow(
@@ -344,7 +414,7 @@ def main():
     finally:
         report = {
             "started_at": started_at.isoformat(),
-            "duration_seconds": round(time.monotonic() - t0, 2),
+            "duration_seconds": round(monotonic() - t0, 2),
             "pages_fetched": STATS["pages_fetched"],
             "cache_hits": STATS["cache_hits"],
             "valid_records": len(clean_records),
@@ -358,6 +428,10 @@ def main():
             (OUTPUT_DIR / "dashboard.html").write_text(
                 render_dashboard(clean_records, report), encoding="utf-8"
             )
+
+        log_event(
+            event="run_end", **{k: v for k, v in report.items() if k != "started_at"}
+        )
 
 
 if __name__ == "__main__":
